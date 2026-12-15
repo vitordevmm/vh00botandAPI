@@ -1,0 +1,7 @@
+DISPLAY_NAME=vh00 Bot e API
+DESCRIPTION=Bot Discord e API privada do painel vh00
+LANGUAGE=node
+CUSTOM_COMMAND=npm run build && npm run start
+MEMORY=512
+VERSION=recommended
+SUBDOMAIN=vh00

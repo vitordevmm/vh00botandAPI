@@ -35,9 +35,10 @@ createEvent({
     async run(client) {
         registerRoutes(app, client);
 
-        const port = env.SERVER_PORT ?? 3000;
+        const port = process.env.PORT ? Number(process.env.PORT) : env.SERVER_PORT ?? 3000;
+        const host = process.env.PORT ? "0.0.0.0" : env.SERVER_HOST ?? "127.0.0.1";
 
-        await app.listen({ port, host: env.SERVER_HOST ?? "127.0.0.1" })
+        await app.listen({ port, host })
         .then(() => {
             console.log(ck.green(
                 `● ${ck.underline("Fastify")} server listening on port ${port}`
