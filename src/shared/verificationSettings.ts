@@ -28,9 +28,23 @@ export const defaultVerificationSettings = {
 export const guildSettingsSchema = z.object({
     entryRoleEnabled: z.boolean(),
     entryRoleId: optionalSnowflake,
+    welcomeEnabled: z.boolean().default(false),
+    welcomeChannelId: optionalSnowflake.default(""),
+    welcomeTitle: z.string().trim().min(1).max(120).default("Bem-vindo ao vh00, {USERMENTION}!"),
+    welcomeDescription: z.string().trim().min(1).max(1500).default("Que bom ter você aqui. Confira os canais do servidor para começar."),
+    welcomeFooter: z.string().trim().max(200).default(""),
+    welcomeImageUrl: z.union([z.url({ protocol: /^https$/ }).max(500), z.literal("")]).default(""),
+    welcomeColor: z.string().regex(/^#[0-9a-fA-F]{6}$/).default("#8fcf78"),
 });
 
 export const defaultGuildSettings = {
     entryRoleEnabled: false,
     entryRoleId: "",
+    welcomeEnabled: false,
+    welcomeChannelId: "",
+    welcomeTitle: "Bem-vindo ao vh00, {USERMENTION}!",
+    welcomeDescription: "Que bom ter você aqui. Confira os canais do servidor para começar.",
+    welcomeFooter: "",
+    welcomeImageUrl: "",
+    welcomeColor: "#8fcf78",
 } satisfies z.infer<typeof guildSettingsSchema>;

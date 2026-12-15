@@ -7,6 +7,7 @@ import { verificationMessage } from "#shared/verificationMessage.js";
 import { ChannelType } from "discord.js";
 import { completePublicVerification, type DiscordUser } from "./publicVerification.js";
 import { verificationOutcome, verificationProgress } from "../verificationPage.js";
+import { termsVersion } from "../verificationPage.js";
 import { z } from "zod";
 import type { Client } from "discord.js";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
@@ -33,7 +34,7 @@ function validOrigin(request: FastifyRequest, reply: FastifyReply) {
     return true;
 }
 
-const pendingVerifications = new Map<string, { user: DiscordUser; expiresAt: number }>();
+const pendingVerifications = new Map<string, { user: DiscordUser; acceptedAt: string; expiresAt: number }>();
 
 function verificationFailure(reply: FastifyReply, body: string, code = 400) {
     return reply.code(code).type("text/html; charset=utf-8").send(verificationOutcome("Não foi possível verificar", body, "error"));
@@ -66,6 +67,9 @@ export function adminRoutes(app: FastifyInstance, client: Client<true>) {
     });
 
     app.get("/auth/verify", { config: { rateLimit: { max: 6, timeWindow: "1 minute" } } }, async (request, reply) => {
+        if (request.session.get("publicTermsVersion") !== termsVersion || typeof request.session.get("publicTermsAcceptedAt") !== "string") {
+            return reply.redirect("/verify");
+        }
         const state = randomBytes(24).toString("hex");
         request.session.set("oauthState" as never, state as never);
         request.session.set("oauthFlow" as never, "verify" as never);
@@ -82,6 +86,8 @@ export function adminRoutes(app: FastifyInstance, client: Client<true>) {
     app.get<{ Querystring: { code?: string; state?: string } }>("/auth/discord/callback", { config: { rateLimit: { max: 10, timeWindow: "1 minute" } } }, async (request, reply) => {
         const expected = request.session.get("oauthState");
         const flow = request.session.get("oauthFlow");
+        const acceptedAt = request.session.get("publicTermsAcceptedAt");
+        const acceptedVersion = request.session.get("publicTermsVersion");
         request.session.regenerate();
         if (!request.query.code || !request.query.state || typeof expected !== "string" || !sameString(request.query.state, expected) || (flow !== "admin" && flow !== "verify")) {
             if (flow === "verify") return verificationFailure(reply, "A sessão expirou ou o retorno do Discord foi inválido. Tente novamente.");
@@ -117,9 +123,10 @@ export function adminRoutes(app: FastifyInstance, client: Client<true>) {
             return reply.code(502).send({ error: "Falha no login do Discord" });
         }
         if (flow === "verify") {
+            if (acceptedVersion !== termsVersion || typeof acceptedAt !== "string") return verificationFailure(reply, "Aceite os termos para continuar.");
             for (const [key, value] of pendingVerifications) if (value.expiresAt < Date.now()) pendingVerifications.delete(key);
             const nonce = randomBytes(24).toString("hex");
-            pendingVerifications.set(nonce, { user, expiresAt: Date.now() + 5 * 60_000 });
+            pendingVerifications.set(nonce, { user, acceptedAt, expiresAt: Date.now() + 5 * 60_000 });
             request.session.set("verifyNonce" as never, nonce as never);
             return reply.type("text/html; charset=utf-8").send(verificationProgress(user, nonce, `https://discord.com/channels/${env.GUILD_ID}`));
         }
@@ -144,7 +151,7 @@ export function adminRoutes(app: FastifyInstance, client: Client<true>) {
             return reply.code(400).send({ status: "error", title: "Sessão expirada", body: "Tente entrar com Discord novamente." });
         }
         try {
-            return await completePublicVerification(client, request, pending.user);
+            return await completePublicVerification(client, request, pending.user, pending.acceptedAt);
         } catch {
             return reply.code(503).send({ status: "error", title: "Verificação indisponível", body: "Não foi possível concluir agora. Tente novamente em instantes." });
         }
@@ -183,6 +190,62 @@ export function adminRoutes(app: FastifyInstance, client: Client<true>) {
             users: users.data().count,
             bot: { online: client.isReady(), guilds: client.guilds.cache.size },
         };
+    });
+
+    app.get("/api/admin/products", async (request, reply) => {
+        if (!authenticated(request, reply)) return;
+        const snapshot = await firestore.collection("products").orderBy("name").limit(100).get();
+        return snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+    });
+
+    app.post("/api/admin/products", async (request, reply) => {
+        if (!authenticated(request, reply) || !validOrigin(request, reply)) return;
+        const parsed = z.object({ name: z.string().trim().min(2).max(80), slug: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/).max(48) }).safeParse(request.body);
+        if (!parsed.success) return reply.code(400).send({ error: "Produto inválido" });
+        const ref = firestore.doc(`products/${parsed.data.slug}`);
+        try {
+            await ref.create({ name: parsed.data.name, slug: parsed.data.slug, active: true, createdAt: new Date().toISOString() });
+        } catch (error) {
+            if (typeof error === "object" && error !== null && "code" in error && error.code === 6) return reply.code(409).send({ error: "Código de produto já usado" });
+            throw error;
+        }
+        return reply.code(201).send({ id: ref.id, name: parsed.data.name, slug: parsed.data.slug, active: true });
+    });
+
+    app.get("/api/admin/licenses", async (request, reply) => {
+        if (!authenticated(request, reply)) return;
+        const snapshot = await firestore.collection("licenses").orderBy("createdAt", "desc").limit(100).get();
+        return snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+    });
+
+    app.post("/api/admin/licenses", async (request, reply) => {
+        if (!authenticated(request, reply) || !validOrigin(request, reply)) return;
+        const parsed = z.object({ discordId: z.string().regex(/^\d{17,20}$/), productId: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/), durationDays: z.number().int().min(1).max(3650) }).safeParse(request.body);
+        if (!parsed.success) return reply.code(400).send({ error: "Dados da key inválidos" });
+        const [user, product] = await Promise.all([firestore.doc(`users/${parsed.data.discordId}`).get(), firestore.doc(`products/${parsed.data.productId}`).get()]);
+        if (!user.exists) return reply.code(404).send({ error: "Usuário não encontrado na base" });
+        if (!product.exists || product.data()?.active !== true) return reply.code(400).send({ error: "Produto indisponível" });
+        const code = `vh00-${parsed.data.productId}-${randomBytes(18).toString("hex")}`;
+        const now = new Date().toISOString();
+        await firestore.doc(`licenses/${code}`).create({ code, discordId: parsed.data.discordId, productId: parsed.data.productId, productName: product.data()?.name, durationDays: parsed.data.durationDays, status: "issued", createdAt: now, activatedAt: null, expiresAt: null, hwidHash: null, source: "admin" });
+        await firestore.collection("audit").add({ action: "license_create", licenseCode: code, targetDiscordId: parsed.data.discordId, at: now, actor: env.PANEL_OWNER_DISCORD_ID });
+        return reply.code(201).send({ code });
+    });
+
+    app.post<{ Params: { code: string } }>("/api/admin/licenses/:code/revoke", async (request, reply) => {
+        if (!authenticated(request, reply) || !validOrigin(request, reply)) return;
+        if (!/^vh00-[a-z0-9-]+-[a-f0-9]{36}$/.test(request.params.code)) return reply.code(400).send({ error: "Key inválida" });
+        const ref = firestore.doc(`licenses/${request.params.code}`);
+        const now = new Date().toISOString();
+        const exists = await firestore.runTransaction(async transaction => {
+            const snapshot = await transaction.get(ref);
+            if (!snapshot.exists) return false;
+            transaction.update(ref, { status: "revoked", revokedAt: now });
+            return true;
+        });
+        if (!exists) return reply.code(404).send({ error: "Key não encontrada" });
+        await firestore.collection("audit").add({ action: "license_revoke", licenseCode: request.params.code, at: now, actor: env.PANEL_OWNER_DISCORD_ID });
+        return { ok: true };
     });
 
     app.get("/api/admin/bot/health", async (request, reply) => {
@@ -323,6 +386,9 @@ export function adminRoutes(app: FastifyInstance, client: Client<true>) {
         if (!parsed.success || (parsed.data.entryRoleEnabled && !parsed.data.entryRoleId)) {
             return reply.code(400).send({ error: "Selecione um cargo de entrada" });
         }
+        if (parsed.data.welcomeEnabled && !parsed.data.welcomeChannelId) {
+            return reply.code(400).send({ error: "Selecione um canal de boas-vindas" });
+        }
         const verificationSnapshot = await firestore.doc("settings/verification").get();
         if (parsed.data.entryRoleId && verificationSnapshot.data()?.verifiedRoleId === parsed.data.entryRoleId) {
             return reply.code(400).send({ error: "O cargo de entrada deve ser diferente do cargo de verificado" });
@@ -332,6 +398,14 @@ export function adminRoutes(app: FastifyInstance, client: Client<true>) {
             await guild.members.fetchMe();
             const role = await guild.roles.fetch(parsed.data.entryRoleId).catch(() => null);
             if (!role || !role.editable) return reply.code(400).send({ error: "Cargo de entrada indisponível para o bot" });
+        }
+        if (parsed.data.welcomeChannelId) {
+            const guild = await client.guilds.fetch(env.GUILD_ID);
+            const botMember = await guild.members.fetchMe();
+            const channel = await guild.channels.fetch(parsed.data.welcomeChannelId).catch(() => null);
+            if (!channel || channel.type !== ChannelType.GuildText || !channel.permissionsFor(botMember)?.has(["SendMessages", "EmbedLinks"])) {
+                return reply.code(400).send({ error: "Canal de boas-vindas indisponível para o bot" });
+            }
         }
         await firestore.doc("settings/guild").set(parsed.data);
         return parsed.data;

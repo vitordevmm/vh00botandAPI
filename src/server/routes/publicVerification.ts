@@ -3,7 +3,7 @@ import { env } from "#env";
 import { firestore } from "#database";
 import { defaultVerificationSettings, verificationSettingsSchema } from "#shared/verificationSettings.js";
 import { decideVerificationStatus } from "#shared/verificationDecision.js";
-import { verificationLanding } from "../verificationPage.js";
+import { termsVersion, verificationLanding, verificationPolicy } from "../verificationPage.js";
 import type { Client } from "discord.js";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 
@@ -12,9 +12,20 @@ export type VerificationOutcome = { status: "verified" | "review" | "banned" | "
 
 export function publicVerificationRoutes(app: FastifyInstance) {
     app.get("/verify", (_, reply) => reply.type("text/html; charset=utf-8").header("Cache-Control", "no-store").send(verificationLanding()));
+    app.get("/terms", (_, reply) => reply.type("text/html; charset=utf-8").send(verificationPolicy("terms")));
+    app.get("/privacy", (_, reply) => reply.type("text/html; charset=utf-8").send(verificationPolicy("privacy")));
+    app.get("/refunds", (_, reply) => reply.type("text/html; charset=utf-8").send(verificationPolicy("refunds")));
+    app.post<{ Body: { accept?: string } }>("/verify/accept", async (request, reply) => {
+        if (request.headers.origin !== new URL(env.PANEL_APP_URL).origin || request.body?.accept !== "yes") {
+            return reply.code(403).type("text/html; charset=utf-8").send(verificationLanding());
+        }
+        request.session.set("publicTermsVersion" as never, termsVersion as never);
+        request.session.set("publicTermsAcceptedAt" as never, new Date().toISOString() as never);
+        return reply.redirect("/auth/verify");
+    });
 }
 
-export async function completePublicVerification(client: Client<true>, request: FastifyRequest, user: DiscordUser) {
+export async function completePublicVerification(client: Client<true>, request: FastifyRequest, user: DiscordUser, acceptedAt: string) {
     const guild = await client.guilds.fetch(env.GUILD_ID);
     const member = await guild.members.fetch(user.id).catch(() => null);
     if (!member) return { status: "error", title: "Entre no servidor primeiro", body: "Sua conta Discord precisa estar no servidor vh00 antes de concluir a verificação." } satisfies VerificationOutcome;
@@ -73,6 +84,8 @@ export async function completePublicVerification(client: Client<true>, request: 
         hwidHashes: Array.isArray(old.hwidHashes) ? old.hwidHashes : [],
         approvedSharedIpHashes: Array.isArray(old.approvedSharedIpHashes) ? old.approvedSharedIpHashes : [],
         status,
+        termsVersion,
+        termsAcceptedAt: acceptedAt,
     }, { merge: true });
 
     return { ...result, status } satisfies VerificationOutcome;

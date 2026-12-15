@@ -1,6 +1,7 @@
 import { createEvent } from "#base";
 import { env } from "#env";
 import cookie from "@fastify/cookie";
+import formbody from "@fastify/formbody";
 import rateLimit from "@fastify/rate-limit";
 import secureSession from "@fastify/secure-session";
 import staticFiles from "@fastify/static";
@@ -12,6 +13,7 @@ import { registerRoutes } from "./routes/index.js";
 
 const app = fastify();
 app.register(cookie);
+app.register(formbody);
 app.register(rateLimit, { global: false });
 app.register(secureSession, {
     key: Buffer.from(env.PANEL_SESSION_KEY, "hex"),
