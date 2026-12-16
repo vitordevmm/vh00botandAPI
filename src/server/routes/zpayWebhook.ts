@@ -2,12 +2,13 @@ import { randomBytes } from "node:crypto";
 import { env } from "#env";
 import { firestore } from "#database";
 import { createContainer } from "@magicyan/discord";
-import { ChannelType, type Client } from "discord.js";
+import { ChannelType, WebhookClient, type Client } from "discord.js";
 import type { FastifyInstance } from "fastify";
 import type { CartItem } from "#shared/cart.js";
 import { FieldValue } from "firebase-admin/firestore";
 import { createEvent } from "#base";
 import { verifyZpaySignature } from "#shared/zpaySignature.js";
+import { getZpayConfig } from "#shared/zpayConfig.js";
 
 type Event = { event: string; data: { id: string; status: string; amount: number; idempotencyKey?: string; paymentMethod?: string } };
 export async function deliverPaidOrder(client: Client<true>, orderId: string) {
@@ -33,6 +34,14 @@ export async function deliverPaidOrder(client: Client<true>, orderId: string) {
     if (!order.dmMessageId) {
         const dm = await member.send({ flags: "IsComponentsV2", components: [createContainer(0x8fcf78, `## Compra confirmada\n${lines.join("\n\n")}`)], allowedMentions: { parse: [] } });
         await ref.update({ dmMessageId: dm.id });
+    }
+    const zpay = await getZpayConfig();
+    if (zpay.salesDiscordWebhookUrl && !order.salesLogSentAt) {
+        const hook = new WebhookClient({ url: zpay.salesDiscordWebhookUrl });
+        try {
+            await hook.send({ flags: "IsComponentsV2", components: [createContainer(0x8fcf78, `## Venda confirmada\nPedido: ${orderId}\nComprador: ${order.discordId}\nItens: ${items.length}\nTotal: R$ ${(order.totalCents / 100).toFixed(2).replace(".", ",")}`)], allowedMentions: { parse: [] } });
+            await ref.update({ salesLogSentAt: new Date().toISOString() });
+        } finally { hook.destroy(); }
     }
     const channel = await guild.channels.fetch(order.channelId).catch(() => null);
     if (channel?.type === ChannelType.GuildText) {
@@ -84,12 +93,13 @@ async function confirmPaidOrder(client: Client<true>, orderId: string, paymentId
 }
 
 export async function reconcileOrder(client: Client<true>, orderId: string) {
-    if (!env.ZPAY_CLIENT_ID || !env.ZPAY_CLIENT_SECRET) return "unavailable";
+    const zpay = await getZpayConfig();
+    if (!zpay.clientId || !zpay.clientSecret) return "unavailable";
     const ref = firestore.doc(`payments/${orderId}`);
     const order = (await ref.get()).data();
     if (!order) return "missing";
     if (order.status === "paid") { await deliverPaidOrder(client, orderId); return "paid"; }
-    const response = await fetch(`https://zpaysolution.com/api/v1/payments/${encodeURIComponent(order.paymentId ?? order.idempotencyKey)}`, { headers: { "client-id": env.ZPAY_CLIENT_ID, "client-secret": env.ZPAY_CLIENT_SECRET }, signal: AbortSignal.timeout(5000) });
+    const response = await fetch(`https://zpaysolution.com/api/v1/payments/${encodeURIComponent(order.paymentId ?? order.idempotencyKey)}`, { headers: { "client-id": zpay.clientId, "client-secret": zpay.clientSecret }, signal: AbortSignal.timeout(5000) });
     if (!response.ok) return "unavailable";
     const payment = await response.json() as { status?: string; amount?: number; paymentId?: string; idempotencyKey?: string };
     if (payment.status === "paid" && payment.paymentId && await confirmPaidOrder(client, orderId, payment.paymentId, payment)) return "paid";
@@ -108,9 +118,10 @@ export async function reconcileOrder(client: Client<true>, orderId: string) {
 export function zpayWebhookRoutes(app: FastifyInstance, client: Client<true>) {
     app.register(async scope => {
         scope.addContentTypeParser("application/json", { parseAs: "buffer" }, (_request, body, done) => done(null, body));
-        scope.post("/api/webhooks/zpay", { bodyLimit: 256 * 1024 }, async (request, reply) => {
+        scope.post("/api/webhooks/zpay", { bodyLimit: 256 * 1024, config: { rateLimit: { max: 60, timeWindow: "1 minute" } } }, async (request, reply) => {
             const raw = request.body as Buffer;
-            if (!Buffer.isBuffer(raw) || !verifyZpaySignature(raw, String(request.headers["x-zpay-timestamp"] ?? ""), String(request.headers["x-zpay-signature"] ?? ""), env.ZPAY_WEBHOOK_SECRET ?? "")) return reply.code(401).send({ error: "Assinatura inválida" });
+            const zpay = await getZpayConfig();
+            if (!Buffer.isBuffer(raw) || !verifyZpaySignature(raw, String(request.headers["x-zpay-timestamp"] ?? ""), String(request.headers["x-zpay-signature"] ?? ""), zpay.webhookSecret)) return reply.code(401).send({ error: "Assinatura inválida" });
             let event: Event;
             try { event = JSON.parse(raw.toString("utf8")) as Event; } catch { return reply.code(400).send({ error: "JSON inválido" }); }
             if (!["payment.paid", "payment.expired", "payment.failed"].includes(event.event)) return { ok: true };
@@ -141,8 +152,8 @@ export function zpayWebhookRoutes(app: FastifyInstance, client: Client<true>) {
             }
             if (event.data.status !== "paid") return reply.code(400).send({ error: "Estado inválido" });
             if (!["creating", "pending", "paid", "expired", "failed"].includes(order.status)) return reply.code(409).send({ error: "Pedido inválido" });
-            if (!env.ZPAY_CLIENT_ID || !env.ZPAY_CLIENT_SECRET) return reply.code(503).send({ error: "Pagamento indisponível" });
-            const verification = await fetch(`https://zpaysolution.com/api/v1/payments/${encodeURIComponent(event.data.id)}`, { headers: { "client-id": env.ZPAY_CLIENT_ID, "client-secret": env.ZPAY_CLIENT_SECRET }, signal: AbortSignal.timeout(5000) });
+            if (!zpay.clientId || !zpay.clientSecret) return reply.code(503).send({ error: "Pagamento indisponível" });
+            const verification = await fetch(`https://zpaysolution.com/api/v1/payments/${encodeURIComponent(event.data.id)}`, { headers: { "client-id": zpay.clientId, "client-secret": zpay.clientSecret }, signal: AbortSignal.timeout(5000) });
             if (!verification.ok) return reply.code(503).send({ error: "Confirmação indisponível" });
             const payment = await verification.json() as { status?: string; amount?: number; paymentId?: string; idempotencyKey?: string };
             if (!await confirmPaidOrder(client, orderId, event.data.id, payment)) return reply.code(403).send({ error: "Pagamento divergente" });

@@ -8,6 +8,7 @@ import { ResponderType } from "@constatic/base";
 import { AttachmentBuilder, ChannelType, ModalBuilder, PermissionFlagsBits, TextInputBuilder, TextInputStyle, ActionRowBuilder, type Guild, type TextChannel } from "discord.js";
 import { randomUUID } from "node:crypto";
 import { FieldValue } from "firebase-admin/firestore";
+import { getZpayConfig } from "#shared/zpayConfig.js";
 
 function privateMessage(message: string) { return { flags: "IsComponentsV2" as const, components: [createContainer(0x8fcf78, message)] }; }
 function cartRef(discordId: string) { return firestore.doc(`carts/${discordId}`); }
@@ -159,7 +160,8 @@ createResponder({
         await interaction.deferReply({ flags: "Ephemeral" });
         const cart = await loadCart(interaction.user.id, interaction.channelId);
         if (!cart || !cart.items.length) return void await interaction.editReply(privateMessage("Carrinho vazio ou indisponível."));
-        if (!env.ZPAY_CLIENT_ID || !env.ZPAY_CLIENT_SECRET) return void await interaction.editReply(privateMessage("Pagamento temporariamente indisponível."));
+        const zpay = await getZpayConfig();
+        if (!zpay.clientId || !zpay.clientSecret) return void await interaction.editReply(privateMessage("Pagamento temporariamente indisponível."));
         const coupon = await couponFor(cart);
         if (cart.couponCode && (!coupon || !coupon.active || coupon.uses + (coupon.reserved ?? 0) >= coupon.maxUses || (coupon.expiresAt && Date.parse(coupon.expiresAt) <= Date.now()))) return void await interaction.editReply(privateMessage("Cupom indisponível. Remova ou troque o cupom antes de pagar."));
         let total = cartTotal(cart.items, coupon);
@@ -187,7 +189,7 @@ createResponder({
         } catch { return void await interaction.editReply(privateMessage("O carrinho mudou. Revise os itens e tente novamente.")); }
         const channel = interaction.channel as TextChannel;
         await channel.setName(`aguardando-pagamento-${orderId.slice(0, 8)}`).catch(() => undefined);
-        const headers = { "client-id": env.ZPAY_CLIENT_ID, "client-secret": env.ZPAY_CLIENT_SECRET, "Content-Type": "application/json" };
+        const headers = { "client-id": zpay.clientId, "client-secret": zpay.clientSecret, "Content-Type": "application/json" };
         let response: Response | null = null;
         try { response = await fetch("https://zpaysolution.com/api/v1/payments", { method: "POST", headers, body: JSON.stringify({ amount: total.total / 100, payerName: interaction.user.username, description: `Pedido vh00 ${orderId}`, idempotencyKey: `vh00-${orderId}` }), signal: AbortSignal.timeout(15000) }); } catch { /* A operação pode ter sido criada. Consultar a mesma referência. */ }
         if (!response?.ok) response = await fetch(`https://zpaysolution.com/api/v1/payments/${encodeURIComponent(`vh00-${orderId}`)}`, { headers, signal: AbortSignal.timeout(10000) }).catch(() => null);

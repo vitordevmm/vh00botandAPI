@@ -6,6 +6,7 @@ import { defaultGuildSettings, defaultVerificationSettings, guildSettingsSchema,
 import { verificationMessage } from "#shared/verificationMessage.js";
 import { productConfigSchema, couponSchema } from "#shared/commerce.js";
 import { productMessage } from "#shared/productMessage.js";
+import { getZpayConfig, saveZpayConfig, zpayConfigStatus } from "#shared/zpayConfig.js";
 import { deliverPaidOrder, reconcileOrder } from "./zpayWebhook.js";
 import { createContainer } from "@magicyan/discord";
 import { getStorage } from "firebase-admin/storage";
@@ -231,6 +232,40 @@ export function adminRoutes(app: FastifyInstance, client: Client<true>) {
             users: users.data().count,
             bot: { online: client.isReady(), guilds: client.guilds.cache.size },
         };
+    });
+
+    app.get("/api/admin/zpay", async (request, reply) => {
+        if (!authenticated(request, reply)) return;
+        return { ...zpayConfigStatus(await getZpayConfig()), paymentWebhookUrl: `${env.PANEL_BACKEND_URL ?? "https://vh00.shardweb.app"}/api/webhooks/zpay` };
+    });
+
+    app.put("/api/admin/zpay", async (request, reply) => {
+        if (!authenticated(request, reply) || !validOrigin(request, reply)) return;
+        const parsed = z.object({
+            clientId: z.string().regex(/^zpk_[A-Za-z0-9_-]{8,}$/).optional(),
+            clientSecret: z.string().regex(/^zsk_[A-Za-z0-9_-]{8,}$/).optional(),
+            webhookSecret: z.string().regex(/^zwhsec_[A-Za-z0-9_-]{8,}$/).optional(),
+            salesDiscordWebhookUrl: z.union([z.literal(""), z.url({ protocol: /^https$/ }).max(500)]).optional(),
+        }).strict().safeParse(request.body);
+        if (!parsed.success) return reply.code(400).send({ error: "Configuração ZPay inválida" });
+        if (parsed.data.salesDiscordWebhookUrl) {
+            const url = new URL(parsed.data.salesDiscordWebhookUrl);
+            if (!(["discord.com", "discordapp.com"].includes(url.hostname) && /^\/api\/webhooks\/\d{17,20}\/[A-Za-z0-9_-]+$/.test(url.pathname) && !url.search && !url.hash)) return reply.code(400).send({ error: "URL de webhook Discord inválida" });
+        }
+        const config = await saveZpayConfig(parsed.data);
+        await firestore.collection("audit").add({ action: "zpay_config_update", fields: Object.keys(parsed.data), at: new Date().toISOString(), actor: env.PANEL_OWNER_DISCORD_ID });
+        return { ...zpayConfigStatus(config), paymentWebhookUrl: `${env.PANEL_BACKEND_URL ?? "https://vh00.shardweb.app"}/api/webhooks/zpay` };
+    });
+
+    app.post("/api/admin/zpay/test", async (request, reply) => {
+        if (!authenticated(request, reply) || !validOrigin(request, reply)) return;
+        const config = await getZpayConfig();
+        if (!config.clientId || !config.clientSecret) return reply.code(400).send({ error: "Configure as chaves da API primeiro" });
+        try {
+            const response = await fetch("https://zpaysolution.com/api/v1/stats", { headers: { "client-id": config.clientId, "client-secret": config.clientSecret }, signal: AbortSignal.timeout(8000) });
+            if (!response.ok) return reply.code(502).send({ error: `ZPay recusou as chaves (${response.status})` });
+            return { ok: true };
+        } catch { return reply.code(503).send({ error: "Não foi possível consultar a ZPay" }); }
     });
 
     app.get("/api/admin/products", async (request, reply) => {
