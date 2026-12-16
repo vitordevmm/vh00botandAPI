@@ -12,6 +12,7 @@ import fastify from "fastify";
 import { registerRoutes } from "./routes/index.js";
 
 const app = fastify();
+app.addContentTypeParser("application/octet-stream", (_request, payload, done) => done(null, payload));
 app.register(cookie);
 app.register(formbody);
 app.register(rateLimit, { global: false });

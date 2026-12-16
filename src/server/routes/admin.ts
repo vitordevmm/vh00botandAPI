@@ -4,6 +4,14 @@ import { firestore } from "#database";
 import { botSettingsSchema, defaultBotSettings } from "#shared/botSettings.js";
 import { defaultGuildSettings, defaultVerificationSettings, guildSettingsSchema, verificationSettingsSchema } from "#shared/verificationSettings.js";
 import { verificationMessage } from "#shared/verificationMessage.js";
+import { productConfigSchema, couponSchema } from "#shared/commerce.js";
+import { productMessage } from "#shared/productMessage.js";
+import { deliverPaidOrder, reconcileOrder } from "./zpayWebhook.js";
+import { createContainer } from "@magicyan/discord";
+import { getStorage } from "firebase-admin/storage";
+import { randomUUID } from "node:crypto";
+import { Readable, Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { ChannelType } from "discord.js";
 import { completePublicVerification, type DiscordUser } from "./publicVerification.js";
 import { verificationOutcome, verificationProgress } from "../verificationPage.js";
@@ -35,6 +43,7 @@ function validOrigin(request: FastifyRequest, reply: FastifyReply) {
 }
 
 const pendingVerifications = new Map<string, { user: DiscordUser; acceptedAt: string; expiresAt: number }>();
+const uploadTickets = new Map<string, { productId: string; expiresAt: number }>();
 
 function verificationFailure(reply: FastifyReply, body: string, code = 400) {
     return reply.code(code).type("text/html; charset=utf-8").send(verificationOutcome("Não foi possível verificar", body, "error"));
@@ -88,8 +97,9 @@ export function adminRoutes(app: FastifyInstance, client: Client<true>) {
         const flow = request.session.get("oauthFlow");
         const acceptedAt = request.session.get("publicTermsAcceptedAt");
         const acceptedVersion = request.session.get("publicTermsVersion");
+        const downloadProduct = request.session.get("downloadProduct" as never);
         request.session.regenerate();
-        if (!request.query.code || !request.query.state || typeof expected !== "string" || !sameString(request.query.state, expected) || (flow !== "admin" && flow !== "verify")) {
+        if (!request.query.code || !request.query.state || typeof expected !== "string" || !sameString(request.query.state, expected) || (flow !== "admin" && flow !== "verify" && flow !== "download")) {
             if (flow === "verify") return verificationFailure(reply, "A sessão expirou ou o retorno do Discord foi inválido. Tente novamente.");
             return reply.code(400).send({ error: "Estado de autenticação inválido" });
         }
@@ -130,6 +140,11 @@ export function adminRoutes(app: FastifyInstance, client: Client<true>) {
             request.session.set("verifyNonce" as never, nonce as never);
             return reply.type("text/html; charset=utf-8").send(verificationProgress(user, nonce, `https://discord.com/channels/${env.GUILD_ID}`));
         }
+        if (flow === "download") {
+            if (typeof downloadProduct !== "string" || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(downloadProduct)) return reply.code(400).send({ error: "Download inválido" });
+            request.session.set("downloadUserId" as never, user.id as never);
+            return reply.redirect(`/downloads/${downloadProduct}`);
+        }
         if (!sameString(user.id, env.PANEL_OWNER_DISCORD_ID)) {
             return reply.code(403).send({ error: "Esta conta não tem acesso ao painel" });
         }
@@ -160,6 +175,32 @@ export function adminRoutes(app: FastifyInstance, client: Client<true>) {
     app.post("/auth/logout", async (request, reply) => {
         request.session.delete();
         return reply.send({ ok: true });
+    });
+
+    app.get<{ Querystring: { product?: string } }>("/auth/download", async (request, reply) => {
+        const product = request.query.product;
+        if (!product || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(product)) return reply.code(400).send({ error: "Produto inválido" });
+        const state = randomBytes(24).toString("hex");
+        request.session.set("oauthState" as never, state as never);
+        request.session.set("oauthFlow" as never, "download" as never);
+        request.session.set("downloadProduct" as never, product as never);
+        const params = new URLSearchParams({ client_id: env.DISCORD_CLIENT_ID, redirect_uri: `${env.PANEL_PUBLIC_URL}/auth/discord/callback`, response_type: "code", scope: "identify", state });
+        return reply.redirect(`https://discord.com/oauth2/authorize?${params}`);
+    });
+
+    app.get<{ Params: { id: string } }>("/downloads/:id", async (request, reply) => {
+        if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(request.params.id)) return reply.code(404).send();
+        const discordId = request.session.get("downloadUserId" as never);
+        if (typeof discordId !== "string") return reply.redirect(`/auth/download?product=${request.params.id}`);
+        const product = (await firestore.doc(`products/${request.params.id}`).get()).data();
+        if (!product?.file?.path || !product.clientRoleId || !env.FIREBASE_STORAGE_BUCKET) return reply.code(404).send({ error: "Download indisponível" });
+        const guild = await client.guilds.fetch(env.GUILD_ID);
+        const member = await guild.members.fetch(discordId).catch(() => null);
+        if (!member?.roles.cache.has(product.clientRoleId)) return reply.code(403).send({ error: "Acesso restrito a clientes" });
+        const file = getStorage().bucket(env.FIREBASE_STORAGE_BUCKET).file(product.file.path);
+        reply.header("Cache-Control", "private, no-store");
+        const [url] = await file.getSignedUrl({ version: "v4", action: "read", expires: Date.now() + 5 * 60_000, responseDisposition: `attachment; filename="vh00-${request.params.id}.exe"` });
+        return reply.redirect(url);
     });
 
     app.get("/api/admin/me", async (request, reply) => {
@@ -204,12 +245,182 @@ export function adminRoutes(app: FastifyInstance, client: Client<true>) {
         if (!parsed.success) return reply.code(400).send({ error: "Produto inválido" });
         const ref = firestore.doc(`products/${parsed.data.slug}`);
         try {
-            await ref.create({ name: parsed.data.name, slug: parsed.data.slug, active: true, createdAt: new Date().toISOString() });
+            await ref.create({ name: parsed.data.name, slug: parsed.data.slug, title: parsed.data.name, description: "Selecione uma opção para comprar.", footer: "", imageUrl: "", color: "#8fcf78", channelId: "", cartCategoryId: "", clientRoleId: "", downloadChannelId: "", tutorialUrl: "", offers: [], active: false, createdAt: new Date().toISOString(), file: null, salesCount: 0, grossSalesCents: 0 });
         } catch (error) {
             if (typeof error === "object" && error !== null && "code" in error && error.code === 6) return reply.code(409).send({ error: "Código de produto já usado" });
             throw error;
         }
-        return reply.code(201).send({ id: ref.id, name: parsed.data.name, slug: parsed.data.slug, active: true });
+        return reply.code(201).send({ id: ref.id, name: parsed.data.name, slug: parsed.data.slug, active: false });
+    });
+
+    app.put<{ Params: { id: string } }>("/api/admin/products/:id", async (request, reply) => {
+        if (!authenticated(request, reply) || !validOrigin(request, reply)) return;
+        if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(request.params.id)) return reply.code(400).send({ error: "Produto inválido" });
+        const parsed = productConfigSchema.safeParse(request.body);
+        if (!parsed.success) return reply.code(400).send({ error: "Configuração inválida" });
+        const ref = firestore.doc(`products/${request.params.id}`);
+        const snapshot = await ref.get();
+        if (!snapshot.exists) return reply.code(404).send({ error: "Produto não encontrado" });
+        const guild = await client.guilds.fetch(env.GUILD_ID);
+        const botMember = await guild.members.fetchMe();
+        if (parsed.data.channelId) {
+            const channel = await guild.channels.fetch(parsed.data.channelId).catch(() => null);
+            if (!channel || channel.type !== ChannelType.GuildText || !channel.permissionsFor(botMember)?.has(["SendMessages", "ViewChannel"])) return reply.code(400).send({ error: "Canal do produto indisponível" });
+        }
+        if (parsed.data.cartCategoryId) {
+            const category = await guild.channels.fetch(parsed.data.cartCategoryId).catch(() => null);
+            if (!category || category.type !== ChannelType.GuildCategory || !category.permissionsFor(botMember)?.has("ManageChannels")) return reply.code(400).send({ error: "Categoria do carrinho indisponível" });
+        }
+        if (parsed.data.clientRoleId) {
+            const role = await guild.roles.fetch(parsed.data.clientRoleId).catch(() => null);
+            if (!role?.editable) return reply.code(400).send({ error: "Cargo de cliente indisponível" });
+        }
+        if (parsed.data.downloadChannelId) {
+            const channel = await guild.channels.fetch(parsed.data.downloadChannelId).catch(() => null);
+            if (!channel || channel.type !== ChannelType.GuildText || !channel.permissionsFor(botMember)?.has("ViewChannel")) return reply.code(400).send({ error: "Canal de download indisponível" });
+            if (parsed.data.clientRoleId) {
+                const role = await guild.roles.fetch(parsed.data.clientRoleId).catch(() => null);
+                if (!role || !channel.permissionsFor(role)?.has("ViewChannel")) return reply.code(400).send({ error: "O cargo de cliente não pode ver o canal de download" });
+            }
+        }
+        if (parsed.data.active && (!snapshot.data()?.file || !parsed.data.channelId || !parsed.data.cartCategoryId || !parsed.data.clientRoleId || !parsed.data.downloadChannelId)) return reply.code(400).send({ error: "Envie o .exe e configure canais, categoria e cargo antes de ativar" });
+        await ref.update({ ...parsed.data, updatedAt: new Date().toISOString() });
+        return { id: ref.id, ...snapshot.data(), ...parsed.data };
+    });
+
+    app.post<{ Params: { id: string } }>("/api/admin/products/:id/file", { bodyLimit: 250 * 1024 * 1024 }, async (request, reply) => {
+        if (!authenticated(request, reply) || !validOrigin(request, reply)) return;
+        if (!env.FIREBASE_STORAGE_BUCKET) return reply.code(503).send({ error: "Firebase Storage não configurado" });
+        if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(request.params.id) || request.headers["content-type"] !== "application/octet-stream") return reply.code(400).send({ error: "Arquivo inválido" });
+        const ref = firestore.doc(`products/${request.params.id}`);
+        if (!(await ref.get()).exists) return reply.code(404).send({ error: "Produto não encontrado" });
+        const size = Number(request.headers["content-length"]);
+        if (!Number.isInteger(size) || size < 1 || size > 250 * 1024 * 1024) return reply.code(413).send({ error: "O .exe deve ter até 250 MB" });
+        const path = `products/${request.params.id}/${randomUUID()}.exe`;
+        const file = getStorage().bucket(env.FIREBASE_STORAGE_BUCKET).file(path);
+        const input = request.body as Readable;
+        let received = 0;
+        try {
+            await pipeline(input, new Transform({ transform(chunk: Buffer, _encoding, callback) { received += chunk.length; callback(received <= size ? null : new Error("Arquivo maior que o declarado"), chunk); } }), file.createWriteStream({ resumable: false, contentType: "application/vnd.microsoft.portable-executable", validation: "crc32c" }));
+            if (received !== size) throw new Error("Tamanho incompleto");
+            const previous = (await ref.get()).data()?.file?.path;
+            await ref.update({ file: { path, size, uploadedAt: new Date().toISOString() }, updatedAt: new Date().toISOString() });
+            if (typeof previous === "string") await getStorage().bucket(env.FIREBASE_STORAGE_BUCKET).file(previous).delete({ ignoreNotFound: true }).catch(() => undefined);
+            return { ok: true, size };
+        } catch {
+            await file.delete({ ignoreNotFound: true }).catch(() => undefined);
+            return reply.code(500).send({ error: "Falha ao enviar arquivo" });
+        }
+    });
+
+    app.post<{ Params: { id: string } }>("/api/admin/products/:id/upload-ticket", async (request, reply) => {
+        if (!authenticated(request, reply) || !validOrigin(request, reply)) return;
+        if (!env.FIREBASE_STORAGE_BUCKET) return reply.code(503).send({ error: "Firebase Storage não configurado" });
+        if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(request.params.id) || !(await firestore.doc(`products/${request.params.id}`).get()).exists) return reply.code(404).send({ error: "Produto não encontrado" });
+        for (const [key, value] of uploadTickets) if (value.expiresAt < Date.now()) uploadTickets.delete(key);
+        const token = randomBytes(32).toString("hex");
+        uploadTickets.set(token, { productId: request.params.id, expiresAt: Date.now() + 5 * 60_000 });
+        return { url: `${env.PANEL_BACKEND_URL ?? "https://vh00.shardweb.app"}/api/uploads/products/${request.params.id}`, token };
+    });
+
+    app.options<{ Params: { id: string } }>("/api/uploads/products/:id", async (request, reply) => {
+        if (request.headers.origin !== new URL(env.PANEL_APP_URL).origin) return reply.code(403).send();
+        return reply.header("Access-Control-Allow-Origin", request.headers.origin).header("Access-Control-Allow-Methods", "POST, OPTIONS").header("Access-Control-Allow-Headers", "Content-Type, X-VH00-Upload-Token").code(204).send();
+    });
+    app.post<{ Params: { id: string } }>("/api/uploads/products/:id", { bodyLimit: 250 * 1024 * 1024 }, async (request, reply) => {
+        if (request.headers.origin !== new URL(env.PANEL_APP_URL).origin) return reply.code(403).send({ error: "Origem não autorizada" });
+        reply.header("Access-Control-Allow-Origin", new URL(env.PANEL_APP_URL).origin);
+        const token = request.headers["x-vh00-upload-token"];
+        if (typeof token !== "string") return reply.code(401).send({ error: "Envio expirado" });
+        const ticket = uploadTickets.get(token);
+        if (!ticket || ticket.productId !== request.params.id || ticket.expiresAt < Date.now()) return reply.code(401).send({ error: "Envio expirado" });
+        uploadTickets.delete(token);
+        if (!env.FIREBASE_STORAGE_BUCKET || request.headers["content-type"] !== "application/octet-stream") return reply.code(400).send({ error: "Arquivo inválido" });
+        const size = Number(request.headers["content-length"]);
+        if (!Number.isInteger(size) || size < 1 || size > 250 * 1024 * 1024) return reply.code(413).send({ error: "O .exe deve ter até 250 MB" });
+        const ref = firestore.doc(`products/${request.params.id}`);
+        const path = `products/${request.params.id}/${randomUUID()}.exe`;
+        const file = getStorage().bucket(env.FIREBASE_STORAGE_BUCKET).file(path);
+        let received = 0;
+        try {
+            await pipeline(request.body as Readable, new Transform({ transform(chunk: Buffer, _encoding, callback) { received += chunk.length; callback(received <= size ? null : new Error("Arquivo maior que o declarado"), chunk); } }), file.createWriteStream({ resumable: false, contentType: "application/vnd.microsoft.portable-executable", validation: "crc32c" }));
+            if (received !== size) throw new Error("Tamanho incompleto");
+            const previous = (await ref.get()).data()?.file?.path;
+            await ref.update({ file: { path, size, uploadedAt: new Date().toISOString() }, updatedAt: new Date().toISOString() });
+            if (typeof previous === "string") await getStorage().bucket(env.FIREBASE_STORAGE_BUCKET).file(previous).delete({ ignoreNotFound: true }).catch(() => undefined);
+            return { ok: true, size };
+        } catch {
+            await file.delete({ ignoreNotFound: true }).catch(() => undefined);
+            return reply.code(500).send({ error: "Falha ao enviar arquivo" });
+        }
+    });
+
+    app.post<{ Params: { id: string } }>("/api/admin/products/:id/publish", async (request, reply) => {
+        if (!authenticated(request, reply) || !validOrigin(request, reply)) return;
+        const ref = firestore.doc(`products/${request.params.id}`);
+        const snapshot = await ref.get();
+        const product = productConfigSchema.safeParse(snapshot.data());
+        if (!product.success || !product.data.active || !snapshot.data()?.file) return reply.code(400).send({ error: "Produto incompleto ou inativo" });
+        const guild = await client.guilds.fetch(env.GUILD_ID);
+        const channel = await guild.channels.fetch(product.data.channelId).catch(() => null);
+        if (!channel || channel.type !== ChannelType.GuildText) return reply.code(400).send({ error: "Canal indisponível" });
+        const old = snapshot.data()?.publication;
+        const previous = old?.channelId === channel.id && typeof old?.messageId === "string" ? await channel.messages.fetch(old.messageId).catch(() => null) : null;
+        const message = previous ? await previous.edit(productMessage(request.params.id, product.data)) : await channel.send(productMessage(request.params.id, product.data));
+        const downloadChannel = await guild.channels.fetch(product.data.downloadChannelId).catch(() => null);
+        if (!downloadChannel || downloadChannel.type !== ChannelType.GuildText) return reply.code(400).send({ error: "Canal de download indisponível" });
+        const downloadLink = `${env.PANEL_PUBLIC_URL}/downloads/${request.params.id}`;
+        const downloadPayload = { flags: "IsComponentsV2" as const, components: [createContainer(0x8fcf78, `## ${product.data.name}\n[Baixar a versão atual](${downloadLink})${product.data.tutorialUrl ? `\n[Tutorial](${product.data.tutorialUrl})` : ""}`)], allowedMentions: { parse: [] as [] } };
+        const oldDownload = snapshot.data()?.downloadPublication;
+        const downloadPrevious = oldDownload?.channelId === downloadChannel.id && typeof oldDownload?.messageId === "string" ? await downloadChannel.messages.fetch(oldDownload.messageId).catch(() => null) : null;
+        const downloadMessage = downloadPrevious ? await downloadPrevious.edit(downloadPayload) : await downloadChannel.send(downloadPayload);
+        await ref.update({ publication: { channelId: channel.id, messageId: message.id, publishedAt: new Date().toISOString() }, downloadPublication: { channelId: downloadChannel.id, messageId: downloadMessage.id } });
+        return { updated: !!previous };
+    });
+
+    app.get("/api/admin/coupons", async (request, reply) => {
+        if (!authenticated(request, reply)) return;
+        const snapshot = await firestore.collection("coupons").limit(100).get();
+        return snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+    });
+    app.get("/api/admin/payments", async (request, reply) => {
+        if (!authenticated(request, reply)) return;
+        const snapshot = await firestore.collection("payments").orderBy("createdAt", "desc").limit(100).get();
+        return snapshot.docs.map(doc => {
+            const data = doc.data();
+            return { orderId: doc.id, discordId: data.discordId, items: data.items, subtotalCents: data.subtotalCents, discountCents: data.discountCents, totalCents: data.totalCents, status: data.status, createdAt: data.createdAt, paidAt: data.paidAt ?? null, deliveryStatus: data.deliveryStatus ?? null };
+        });
+    });
+    app.get<{ Params: { id: string } }>("/api/admin/payments/:id", async (request, reply) => {
+        if (!authenticated(request, reply)) return;
+        if (!/^[a-f0-9-]{36}$/.test(request.params.id)) return reply.code(400).send({ error: "Pedido inválido" });
+        const snapshot = await firestore.doc(`payments/${request.params.id}`).get();
+        if (!snapshot.exists) return reply.code(404).send({ error: "Pedido não encontrado" });
+        const order = snapshot.data()!;
+        return { orderId: snapshot.id, discordId: order.discordId, status: order.status, deliveryStatus: order.deliveryStatus ?? null, keys: order.keys ?? [], items: order.items, totalCents: order.totalCents, createdAt: order.createdAt, paidAt: order.paidAt ?? null };
+    });
+    app.post<{ Params: { id: string } }>("/api/admin/payments/:id/deliver", async (request, reply) => {
+        if (!authenticated(request, reply) || !validOrigin(request, reply)) return;
+        if (!/^[a-f0-9-]{36}$/.test(request.params.id)) return reply.code(400).send({ error: "Pedido inválido" });
+        const snapshot = await firestore.doc(`payments/${request.params.id}`).get();
+        if (snapshot.data()?.status !== "paid") return reply.code(400).send({ error: "Pedido ainda não foi pago" });
+        try { await deliverPaidOrder(client, request.params.id); } catch { return reply.code(503).send({ error: "Entrega falhou. Verifique a DM e as permissões do bot." }); }
+        return { ok: true };
+    });
+    app.post<{ Params: { id: string } }>("/api/admin/payments/:id/reconcile", async (request, reply) => {
+        if (!authenticated(request, reply) || !validOrigin(request, reply)) return;
+        if (!/^[a-f0-9-]{36}$/.test(request.params.id)) return reply.code(400).send({ error: "Pedido inválido" });
+        try { return { status: await reconcileOrder(client, request.params.id) }; }
+        catch { return reply.code(503).send({ error: "Consulta da ZPay indisponível" }); }
+    });
+    app.put<{ Params: { code: string } }>("/api/admin/coupons/:code", async (request, reply) => {
+        if (!authenticated(request, reply) || !validOrigin(request, reply)) return;
+        const parsed = couponSchema.safeParse(request.body);
+        if (!parsed.success || parsed.data.code !== request.params.code) return reply.code(400).send({ error: "Cupom inválido" });
+        const ref = firestore.doc(`coupons/${parsed.data.code}`);
+        const old = (await ref.get()).data();
+        await ref.set({ ...parsed.data, uses: typeof old?.uses === "number" ? old.uses : 0, reserved: typeof old?.reserved === "number" ? old.reserved : 0, updatedAt: new Date().toISOString() });
+        return { ok: true };
     });
 
     app.get("/api/admin/licenses", async (request, reply) => {
@@ -288,6 +499,7 @@ export function adminRoutes(app: FastifyInstance, client: Client<true>) {
         const [roles, channels] = await Promise.all([guild.roles.fetch(), guild.channels.fetch()]);
         return {
             roles: roles.filter(role => role.id !== guild.id && !role.managed && role.editable).map(role => ({ id: role.id, name: role.name })).sort((a, b) => a.name.localeCompare(b.name)),
+            categories: channels.filter(channel => channel?.type === ChannelType.GuildCategory && channel.permissionsFor(botMember)?.has("ManageChannels")).map(channel => ({ id: channel!.id, name: channel!.name })),
             mentionRoles: roles.filter(role => role.id !== guild.id).map(role => ({ id: role.id, name: role.name })),
             mentionChannels: channels.filter(channel => channel !== null).map(channel => ({ id: channel!.id, name: channel!.name })),
             channels: channels.filter(channel => channel?.type === ChannelType.GuildText && channel.permissionsFor(botMember)?.has("SendMessages")).map(channel => {

@@ -4,6 +4,7 @@ import { homeRoute } from "./home.js";
 import { adminRoutes } from "./admin.js";
 import { publicVerificationRoutes } from "./publicVerification.js";
 import { licenseRoutes } from "./licenses.js";
+import { zpayWebhookRoutes } from "./zpayWebhook.js";
 
 export function registerRoutes(app: FastifyInstance, client: Client<true>) {
     homeRoute(app, client);
@@ -11,4 +12,5 @@ export function registerRoutes(app: FastifyInstance, client: Client<true>) {
     adminRoutes(app, client);
     publicVerificationRoutes(app);
     licenseRoutes(app);
+    zpayWebhookRoutes(app, client);
 }
