@@ -9,6 +9,7 @@ import { AttachmentBuilder, ChannelType, ModalBuilder, PermissionFlagsBits, Text
 import { randomUUID } from "node:crypto";
 import { FieldValue } from "firebase-admin/firestore";
 import { getZpayConfig } from "#shared/zpayConfig.js";
+import { closeOpenCart } from "#shared/cartLifecycle.js";
 
 function privateMessage(message: string) { return { flags: "IsComponentsV2" as const, components: [createContainer(0x8fcf78, message)] }; }
 function cartRef(discordId: string) { return firestore.doc(`carts/${discordId}`); }
@@ -28,23 +29,6 @@ async function touchCart(discordId: string, channelId: string) {
         const snapshot = await transaction.get(ref);
         if (snapshot.data()?.status === "open" && snapshot.data()?.channelId === channelId) transaction.update(ref, { lastActivityAt: new Date().toISOString() });
     });
-}
-async function closeCart(discordId: string, channelId: string, automatic: boolean, guild: Guild) {
-    const ref = cartRef(discordId);
-    const cart = await firestore.runTransaction(async transaction => {
-        const snapshot = await transaction.get(ref);
-        const current = snapshot.data() as Cart | undefined;
-        if (!current || current.channelId !== channelId) return null;
-        if (current.status === "closing" && automatic) return current;
-        if (current.status !== "open" || (automatic && !cartIdle(current))) return null;
-        transaction.update(ref, { status: "closing", closedReason: automatic ? "inactive" : "user", closedAt: new Date().toISOString() });
-        return current;
-    });
-    if (!cart) return false;
-    const channel = await guild.channels.fetch(channelId).catch(() => null);
-    if (channel?.type === ChannelType.GuildText) await channel.delete(automatic ? "Carrinho inativo por 2 horas" : "Carrinho fechado pelo comprador");
-    await ref.delete();
-    return true;
 }
 async function renderCart(guild: Guild, cart: Cart) {
     const channel = await guild.channels.fetch(cart.channelId);
@@ -185,7 +169,7 @@ createResponder({
     async run(interaction) {
         await interaction.deferReply({ flags: "Ephemeral" });
         if (!interaction.guild || !interaction.channelId) return void await interaction.editReply(privateMessage("Carrinho indisponível."));
-        const closed = await closeCart(interaction.user.id, interaction.channelId, false, interaction.guild);
+        const closed = await closeOpenCart(interaction.guild, interaction.user.id, interaction.channelId, "user");
         return void await interaction.editReply(privateMessage(closed ? `${constants.emojis.confirmar} Carrinho fechado.` : "Este carrinho não está aberto para sua conta."));
     },
 });
@@ -201,7 +185,7 @@ createEvent({ name: "Close inactive carts", event: "clientReady", once: true, as
         const guild = await client.guilds.fetch(env.GUILD_ID);
         for (const doc of snapshot.docs) {
             const cart = doc.data() as Cart;
-            if (cart.status === "closing" || (cart.status === "open" && cartIdle(cart))) await closeCart(doc.id, cart.channelId, true, guild).catch(() => undefined);
+            if (cart.status === "closing" || (cart.status === "open" && cartIdle(cart))) await closeOpenCart(guild, doc.id, cart.channelId, "inactive").catch(() => undefined);
         }
     }
     await sweep().catch(() => undefined);
