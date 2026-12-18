@@ -264,7 +264,7 @@ export function adminRoutes(app: FastifyInstance, client: Client<true>) {
     app.get("/api/admin/products", async (request, reply) => {
         if (!authenticated(request, reply)) return;
         const snapshot = await firestore.collection("products").orderBy("name").limit(100).get();
-        return snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+        return snapshot.docs.filter(doc => !doc.data().archivedAt).map(doc => ({ id: doc.id, ...doc.data() }));
     });
 
     app.post("/api/admin/products", async (request, reply) => {
@@ -285,10 +285,13 @@ export function adminRoutes(app: FastifyInstance, client: Client<true>) {
         if (!authenticated(request, reply) || !validOrigin(request, reply)) return;
         if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(request.params.id)) return reply.code(400).send({ error: "Produto inválido" });
         const parsed = productConfigSchema.safeParse(request.body);
-        if (!parsed.success) return reply.code(400).send({ error: "Configuração inválida" });
+        if (!parsed.success) {
+            const issue = parsed.error.issues[0];
+            return reply.code(400).send({ error: `Configuração inválida em ${issue?.path.join(".") || "produto"}: ${issue?.message || "verifique os campos"}` });
+        }
         const ref = firestore.doc(`products/${request.params.id}`);
         const snapshot = await ref.get();
-        if (!snapshot.exists) return reply.code(404).send({ error: "Produto não encontrado" });
+        if (!snapshot.exists || snapshot.data()?.archivedAt) return reply.code(404).send({ error: "Produto não encontrado" });
         const guild = await client.guilds.fetch(env.GUILD_ID);
         const botMember = await guild.members.fetchMe();
         if (parsed.data.channelId) {
@@ -311,9 +314,26 @@ export function adminRoutes(app: FastifyInstance, client: Client<true>) {
                 if (!role || !channel.permissionsFor(role)?.has("ViewChannel")) return reply.code(400).send({ error: "O cargo de cliente não pode ver o canal de download" });
             }
         }
-        if (parsed.data.active && (!parsed.data.downloadUrl || !parsed.data.channelId || !parsed.data.cartCategoryId || !parsed.data.clientRoleId || !parsed.data.downloadChannelId)) return reply.code(400).send({ error: "Informe o link de download e configure canais, categoria e cargo antes de ativar" });
+        if (parsed.data.active && (!parsed.data.downloadUrl || !parsed.data.channelId || !parsed.data.cartCategoryId || !parsed.data.clientRoleId || !parsed.data.downloadChannelId || parsed.data.offers.length === 0)) return reply.code(400).send({ error: "Informe uma opção de preço, o link de download, os canais, a categoria e o cargo antes de ativar" });
         await ref.update({ ...parsed.data, updatedAt: new Date().toISOString() });
         return { id: ref.id, ...snapshot.data(), ...parsed.data };
+    });
+
+    app.delete<{ Params: { id: string } }>("/api/admin/products/:id", async (request, reply) => {
+        if (!authenticated(request, reply) || !validOrigin(request, reply)) return;
+        if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(request.params.id)) return reply.code(400).send({ error: "Produto inválido" });
+        const ref = firestore.doc(`products/${request.params.id}`);
+        const snapshot = await ref.get();
+        if (!snapshot.exists || snapshot.data()?.archivedAt) return reply.code(404).send({ error: "Produto não encontrado" });
+        await ref.update({ active: false, archivedAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
+        const publication = snapshot.data()?.publication;
+        if (publication?.channelId && publication?.messageId) {
+            const guild = await client.guilds.fetch(env.GUILD_ID).catch(() => null);
+            const channel = await guild?.channels.fetch(publication.channelId).catch(() => null);
+            if (channel?.type === ChannelType.GuildText) await channel.messages.delete(publication.messageId).catch(() => undefined);
+        }
+        await firestore.collection("audit").add({ action: "product_archive", productId: request.params.id, at: new Date().toISOString(), actor: env.PANEL_OWNER_DISCORD_ID }).catch(() => undefined);
+        return { ok: true };
     });
 
     app.post<{ Params: { id: string } }>("/api/admin/products/:id/publish", async (request, reply) => {

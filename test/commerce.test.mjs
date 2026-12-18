@@ -19,6 +19,7 @@ test('cupom vencido não altera o valor e percentual acima de cem é rejeitado',
 
 test('ofertas duplicadas e preço abaixo de R$ 2 são recusados', () => {
   const base = { name: 'Fivem', title: 'Fivem', description: 'Produto', footer: '', imageUrl: '', color: '#8fcf78', channelId: '', cartCategoryId: '', clientRoleId: '', downloadChannelId: '', downloadUrl: '', tutorialUrl: '', active: false }
+  assert.equal(productConfigSchema.safeParse({ ...base, offers: [] }).success, true)
   const offer = { id: 'one-day', label: '24 horas', durationDays: 1, priceCents: 1000 }
   assert.equal(productConfigSchema.safeParse({ ...base, offers: [offer, offer] }).success, false)
   assert.equal(productConfigSchema.safeParse({ ...base, offers: [{ ...offer, priceCents: 199 }] }).success, false)

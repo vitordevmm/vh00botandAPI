@@ -160,6 +160,8 @@ createResponder({
         await interaction.deferReply({ flags: "Ephemeral" });
         const cart = await loadCart(interaction.user.id, interaction.channelId);
         if (!cart || !cart.items.length) return void await interaction.editReply(privateMessage("Carrinho vazio ou indisponível."));
+        const productSnapshots = await Promise.all([...new Set(cart.items.map(item => item.productId))].map(id => firestore.doc(`products/${id}`).get()));
+        if (productSnapshots.some(snapshot => !snapshot.exists || !snapshot.data()?.active || snapshot.data()?.archivedAt)) return void await interaction.editReply(privateMessage("Um produto do carrinho não está mais disponível. Remova o item antes de pagar."));
         const zpay = await getZpayConfig();
         if (!zpay.clientId || !zpay.clientSecret) return void await interaction.editReply(privateMessage("Pagamento temporariamente indisponível."));
         const coupon = await couponFor(cart);
