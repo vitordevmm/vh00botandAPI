@@ -1,8 +1,8 @@
-import { createResponder } from "#base";
+import { createEvent, createResponder } from "#base";
 import { firestore } from "#database";
 import { env } from "#env";
 import { productConfigSchema, couponSchema } from "#shared/commerce.js";
-import { cartMessage, cartTotal, type Cart, type CartItem, type CouponData } from "#shared/cart.js";
+import { cartIdle, cartMessage, cartTotal, type Cart, type CartItem, type CouponData } from "#shared/cart.js";
 import { createContainer, createMediaGallery } from "@magicyan/discord";
 import { ResponderType } from "@constatic/base";
 import { AttachmentBuilder, ChannelType, ModalBuilder, PermissionFlagsBits, TextInputBuilder, TextInputStyle, ActionRowBuilder, type Guild, type TextChannel } from "discord.js";
@@ -21,6 +21,30 @@ async function loadCart(discordId: string, channelId: string) {
     const snapshot = await cartRef(discordId).get();
     const cart = snapshot.data() as Cart | undefined;
     return cart?.channelId === channelId && cart.status === "open" ? cart : null;
+}
+async function touchCart(discordId: string, channelId: string) {
+    const ref = cartRef(discordId);
+    await firestore.runTransaction(async transaction => {
+        const snapshot = await transaction.get(ref);
+        if (snapshot.data()?.status === "open" && snapshot.data()?.channelId === channelId) transaction.update(ref, { lastActivityAt: new Date().toISOString() });
+    });
+}
+async function closeCart(discordId: string, channelId: string, automatic: boolean, guild: Guild) {
+    const ref = cartRef(discordId);
+    const cart = await firestore.runTransaction(async transaction => {
+        const snapshot = await transaction.get(ref);
+        const current = snapshot.data() as Cart | undefined;
+        if (!current || current.channelId !== channelId) return null;
+        if (current.status === "closing" && automatic) return current;
+        if (current.status !== "open" || (automatic && !cartIdle(current))) return null;
+        transaction.update(ref, { status: "closing", closedReason: automatic ? "inactive" : "user", closedAt: new Date().toISOString() });
+        return current;
+    });
+    if (!cart) return false;
+    const channel = await guild.channels.fetch(channelId).catch(() => null);
+    if (channel?.type === ChannelType.GuildText) await channel.delete(automatic ? "Carrinho inativo por 2 horas" : "Carrinho fechado pelo comprador");
+    await ref.delete();
+    return true;
 }
 async function renderCart(guild: Guild, cart: Cart) {
     const channel = await guild.channels.fetch(cart.channelId);
@@ -51,7 +75,7 @@ createResponder({
                     const snapshot = await transaction.get(ref);
                     const current = snapshot.data() as Cart | undefined;
                     if (!current || current.status !== "open" || current.items.length >= 20) throw new Error("Carrinho alterado; tente novamente");
-                    transaction.update(ref, { items: [...current.items, item], couponCode: null });
+                    transaction.update(ref, { items: [...current.items, item], couponCode: null, lastActivityAt: new Date().toISOString() });
                 });
                 await renderCart(interaction.guild!, (await ref.get()).data() as Cart);
                 return void await interaction.editReply(privateMessage(`Item adicionado em <#${channel.id}>.`));
@@ -65,7 +89,8 @@ createResponder({
             await firestore.runTransaction(async transaction => {
                 const snapshot = await transaction.get(ref);
                 if (snapshot.exists && ["creating", "open", "awaiting_payment"].includes(snapshot.data()?.status)) throw new Error("Carrinho já existe; tente novamente");
-                transaction.set(ref, { discordId: interaction.user.id, channelId: "", categoryId: category.id, status: "creating", items: [item], couponCode: null, createdAt: new Date().toISOString() });
+                const now = new Date().toISOString();
+                transaction.set(ref, { discordId: interaction.user.id, channelId: "", categoryId: category.id, status: "creating", items: [item], couponCode: null, createdAt: now, lastActivityAt: now });
             });
         } catch { return void await interaction.editReply(privateMessage("Seu carrinho já existe. Tente novamente em instantes.")); }
         try {
@@ -75,7 +100,7 @@ createResponder({
                 { id: interaction.user.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory] },
                 { id: botMember.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ManageChannels, PermissionFlagsBits.ReadMessageHistory] },
             ] });
-            await ref.update({ channelId: channel.id, status: "open" });
+            await ref.update({ channelId: channel.id, status: "open", lastActivityAt: new Date().toISOString() });
             await renderCart(guild, (await ref.get()).data() as Cart);
             return void await interaction.editReply(privateMessage(`Seu carrinho foi criado em <#${channel.id}>.`));
         } catch (error) {
@@ -99,7 +124,7 @@ createResponder({
                 const snapshot = await transaction.get(ref);
                 const current = snapshot.data() as Cart | undefined;
                 if (!current || current.status !== "open" || position >= current.items.length) throw new Error("Carrinho alterado");
-                transaction.update(ref, { items: current.items.filter((_, i) => i !== position), couponCode: null });
+                transaction.update(ref, { items: current.items.filter((_, i) => i !== position), couponCode: null, lastActivityAt: new Date().toISOString() });
             });
         } catch { return void await interaction.editReply(privateMessage("O carrinho mudou. Tente novamente.")); }
         const updated = (await ref.get()).data() as Cart;
@@ -113,6 +138,7 @@ createResponder({
     customId: "shop/coupon", types: [ResponderType.Button], cache: "cached",
     async run(interaction) {
         if (!await loadCart(interaction.user.id, interaction.channelId)) return void await interaction.reply({ ...privateMessage("Este carrinho não está aberto para sua conta."), flags: ["Ephemeral", "IsComponentsV2"] });
+        await touchCart(interaction.user.id, interaction.channelId);
         const modal = new ModalBuilder().setCustomId("shop/coupon-submit").setTitle("Aplicar cupom");
         modal.addComponents(new ActionRowBuilder<TextInputBuilder>().addComponents(new TextInputBuilder().setCustomId("code").setLabel("Código do cupom").setStyle(TextInputStyle.Short).setRequired(true).setMaxLength(24)));
         return void await interaction.showModal(modal);
@@ -135,7 +161,7 @@ createResponder({
             const ref = cartRef(interaction.user.id);
             const current = await transaction.get(ref);
             if (current.data()?.status !== "open" || current.data()?.channelId !== interaction.channelId) throw new Error("Carrinho alterado");
-            transaction.update(ref, { couponCode: code });
+            transaction.update(ref, { couponCode: code, lastActivityAt: new Date().toISOString() });
         });
         await renderCart(interaction.guild!, (await cartRef(interaction.user.id).get()).data() as Cart);
         return void await interaction.editReply(privateMessage("Cupom aplicado."));
@@ -148,11 +174,39 @@ createResponder({
         await interaction.deferReply({ flags: "Ephemeral" });
         const cart = await loadCart(interaction.user.id, interaction.channelId);
         if (!cart) return void await interaction.editReply(privateMessage("Carrinho indisponível."));
-        await cartRef(interaction.user.id).update({ couponCode: null });
+        await cartRef(interaction.user.id).update({ couponCode: null, lastActivityAt: new Date().toISOString() });
         await renderCart(interaction.guild!, (await cartRef(interaction.user.id).get()).data() as Cart);
         return void await interaction.editReply(privateMessage("Cupom removido."));
     },
 });
+
+createResponder({
+    customId: "shop/close", types: [ResponderType.Button], cache: "cached",
+    async run(interaction) {
+        await interaction.deferReply({ flags: "Ephemeral" });
+        if (!interaction.guild || !interaction.channelId) return void await interaction.editReply(privateMessage("Carrinho indisponível."));
+        const closed = await closeCart(interaction.user.id, interaction.channelId, false, interaction.guild);
+        return void await interaction.editReply(privateMessage(closed ? `${constants.emojis.confirmar} Carrinho fechado.` : "Este carrinho não está aberto para sua conta."));
+    },
+});
+
+createEvent({ name: "Track cart messages", event: "messageCreate", async run(message) {
+    if (message.author.bot || message.guildId !== env.GUILD_ID || message.channel.type !== ChannelType.GuildText || !message.channel.name.startsWith("carrinho-")) return;
+    await touchCart(message.author.id, message.channelId);
+} });
+
+createEvent({ name: "Close inactive carts", event: "clientReady", once: true, async run(client) {
+    async function sweep() {
+        const snapshot = await firestore.collection("carts").where("status", "in", ["open", "closing"]).limit(100).get();
+        const guild = await client.guilds.fetch(env.GUILD_ID);
+        for (const doc of snapshot.docs) {
+            const cart = doc.data() as Cart;
+            if (cart.status === "closing" || (cart.status === "open" && cartIdle(cart))) await closeCart(doc.id, cart.channelId, true, guild).catch(() => undefined);
+        }
+    }
+    await sweep().catch(() => undefined);
+    setInterval(() => { void sweep().catch(() => undefined); }, 5 * 60_000);
+} });
 
 createResponder({
     customId: "shop/pay", types: [ResponderType.Button], cache: "cached",
@@ -160,6 +214,7 @@ createResponder({
         await interaction.deferReply({ flags: "Ephemeral" });
         const cart = await loadCart(interaction.user.id, interaction.channelId);
         if (!cart || !cart.items.length) return void await interaction.editReply(privateMessage("Carrinho vazio ou indisponível."));
+        await touchCart(interaction.user.id, interaction.channelId);
         const productSnapshots = await Promise.all([...new Set(cart.items.map(item => item.productId))].map(id => firestore.doc(`products/${id}`).get()));
         if (productSnapshots.some(snapshot => !snapshot.exists || !snapshot.data()?.active || snapshot.data()?.archivedAt)) return void await interaction.editReply(privateMessage("Um produto do carrinho não está mais disponível. Remova o item antes de pagar."));
         const zpay = await getZpayConfig();
@@ -206,7 +261,7 @@ createResponder({
             if (snapshot.data()?.status === "creating") transaction.update(ref, { status: "pending", paymentId: payment.paymentId, pixCode: copyPaste, updatedAt: new Date().toISOString() });
         });
         const qr = qrBase64 ? new AttachmentBuilder(Buffer.from(qrBase64.replace(/^data:image\/png;base64,/, ""), "base64"), { name: "pix.png" }) : null;
-        await channel.send({ flags: "IsComponentsV2", components: [createContainer(0x8fcf78, `## Pagamento Pix\nPedido: ${orderId}\nTotal: R$ ${(total.total / 100).toFixed(2).replace(".", ",")}\nCopie o código abaixo no aplicativo do seu banco:\n\`\`\`\n${copyPaste}\n\`\`\`\nA key será enviada na DM após a confirmação.`, ...(qr ? [createMediaGallery("attachment://pix.png")] : []))], files: qr ? [qr] : [], allowedMentions: { parse: [] } });
+        await channel.send({ flags: "IsComponentsV2", components: [createContainer(0x8fcf78, `## ${constants.emojis.pixicon} Pagamento Pix\nPedido: ${orderId}\nTotal: R$ ${(total.total / 100).toFixed(2).replace(".", ",")}\nCopie o código abaixo no aplicativo do seu banco:\n\`\`\`\n${copyPaste}\n\`\`\`\n${constants.emojis.keyicon} A key será enviada na DM após a confirmação.`, ...(qr ? [createMediaGallery("attachment://pix.png")] : []))], files: qr ? [qr] : [], allowedMentions: { parse: [] } });
         return void await interaction.editReply(privateMessage("Pix gerado. Confira o código neste canal."));
     },
 });

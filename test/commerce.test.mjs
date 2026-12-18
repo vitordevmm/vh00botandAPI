@@ -1,11 +1,19 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { cartTotal } from '../src/shared/cart.ts'
+import { cartIdle, cartTotal } from '../src/shared/cart.ts'
 import { couponSchema, productConfigSchema } from '../src/shared/commerce.ts'
 import { verifyZpaySignature } from '../src/shared/zpaySignature.ts'
 import { createHmac } from 'node:crypto'
 
 const item = { productId: 'fivem', productName: 'Fivem', offerId: 'one-day', label: '24 horas', durationDays: 1, priceCents: 1000, clientRoleId: '', downloadChannelId: '', tutorialUrl: '' }
+
+test('carrinho expira após duas horas sem atividade e usa criação como fallback', () => {
+  const start = '2026-12-18T00:00:00.000Z'
+  const cart = { createdAt: start, lastActivityAt: '2026-12-18T01:00:00.000Z' }
+  assert.equal(cartIdle(cart, Date.parse('2026-12-18T02:00:00.000Z')), false)
+  assert.equal(cartIdle(cart, Date.parse('2026-12-18T03:00:00.000Z')), true)
+  assert.equal(cartIdle({ createdAt: start }, Date.parse('2026-12-18T02:00:00.000Z')), true)
+})
 
 test('carrinho soma vários itens e aplica desconto percentual sem ficar abaixo do mínimo Pix', () => {
   assert.deepEqual(cartTotal([item, { ...item, priceCents: 3000 }], { type: 'percent', value: 25, active: true, maxUses: 10, uses: 0, expiresAt: null }), { subtotal: 4000, discount: 1000, total: 3000 })

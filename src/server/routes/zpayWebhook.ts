@@ -32,7 +32,7 @@ export async function deliverPaidOrder(client: Client<true>, orderId: string) {
     const keys = order.keys as { code: string; item: CartItem }[];
     const lines = keys.map(({ code, item }) => `${item.productName} — ${item.label}\nKey: \`${code}\`\nDownload: https://discord.com/channels/${env.GUILD_ID}/${item.downloadChannelId}${item.tutorialUrl ? `\nTutorial: ${item.tutorialUrl}` : ""}`);
     if (!order.dmMessageId) {
-        const dm = await member.send({ flags: "IsComponentsV2", components: [createContainer(0x8fcf78, `## Compra confirmada\n${lines.join("\n\n")}`)], allowedMentions: { parse: [] } });
+        const dm = await member.send({ flags: "IsComponentsV2", components: [createContainer(0x8fcf78, `## ${constants.emojis.confirmar} Compra confirmada\n${lines.join("\n\n")}`)], allowedMentions: { parse: [] } });
         await ref.update({ dmMessageId: dm.id });
     }
     const zpay = await getZpayConfig();
