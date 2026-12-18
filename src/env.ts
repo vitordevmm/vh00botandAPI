@@ -19,7 +19,6 @@ export const env = await validateEnv(z.looseObject({
     PANEL_BACKEND_URL: z.url().optional(),
     PANEL_SESSION_KEY: z.string().regex(/^[a-f0-9]{64}$/),
     IDENTIFIER_HASH_KEY: z.string().regex(/^[a-f0-9]{64}$/),
-    FIREBASE_STORAGE_BUCKET: z.string().min(3).optional(),
     ZPAY_CLIENT_ID: z.string().startsWith("zpk_").optional(),
     ZPAY_CLIENT_SECRET: z.string().startsWith("zsk_").optional(),
     ZPAY_WEBHOOK_SECRET: z.string().startsWith("zwhsec_").optional(),

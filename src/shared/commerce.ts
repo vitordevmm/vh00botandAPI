@@ -18,6 +18,7 @@ export const productConfigSchema = z.object({
     cartCategoryId: snowflake.or(z.literal("")),
     clientRoleId: snowflake.or(z.literal("")),
     downloadChannelId: snowflake.or(z.literal("")),
+    downloadUrl: z.union([z.url({ protocol: /^https$/ }).max(1000), z.literal("")]),
     tutorialUrl: z.union([z.url({ protocol: /^https$/ }).max(500), z.literal("")]),
     offers: z.array(offerSchema).min(1).max(25).refine(items => new Set(items.map(item => item.id)).size === items.length),
     active: z.boolean(),
