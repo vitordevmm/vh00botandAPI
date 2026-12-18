@@ -8,6 +8,7 @@ import { productConfigSchema, couponSchema } from "#shared/commerce.js";
 import { productMessage } from "#shared/productMessage.js";
 import { getZpayConfig, saveZpayConfig, zpayConfigStatus } from "#shared/zpayConfig.js";
 import { deliverPaidOrder, reconcileOrder } from "./zpayWebhook.js";
+import { deleteOrderCart } from "#shared/cartLifecycle.js";
 import { createContainer } from "@magicyan/discord";
 import { ChannelType } from "discord.js";
 import { completePublicVerification, type DiscordUser } from "./publicVerification.js";
@@ -389,7 +390,7 @@ export function adminRoutes(app: FastifyInstance, client: Client<true>) {
     app.get("/api/admin/payments", async (request, reply) => {
         if (!authenticated(request, reply)) return;
         const snapshot = await firestore.collection("payments").orderBy("createdAt", "desc").limit(100).get();
-        return snapshot.docs.map(doc => {
+        return snapshot.docs.filter(doc => !doc.data().hiddenAt || doc.data().status === "paid").map(doc => {
             const data = doc.data();
             return { orderId: doc.id, discordId: data.discordId, items: data.items, subtotalCents: data.subtotalCents, discountCents: data.discountCents, totalCents: data.totalCents, status: data.status, createdAt: data.createdAt, paidAt: data.paidAt ?? null, deliveryStatus: data.deliveryStatus ?? null };
         });
@@ -401,6 +402,25 @@ export function adminRoutes(app: FastifyInstance, client: Client<true>) {
         if (!snapshot.exists) return reply.code(404).send({ error: "Pedido não encontrado" });
         const order = snapshot.data()!;
         return { orderId: snapshot.id, discordId: order.discordId, status: order.status, deliveryStatus: order.deliveryStatus ?? null, keys: order.keys ?? [], items: order.items, totalCents: order.totalCents, createdAt: order.createdAt, paidAt: order.paidAt ?? null };
+    });
+    app.delete<{ Params: { id: string } }>("/api/admin/payments/:id", async (request, reply) => {
+        if (!authenticated(request, reply) || !validOrigin(request, reply)) return;
+        if (!/^[a-f0-9-]{36}$/.test(request.params.id)) return reply.code(400).send({ error: "Pedido inválido" });
+        const ref = firestore.doc(`payments/${request.params.id}`);
+        const order = await firestore.runTransaction(async transaction => {
+            const snapshot = await transaction.get(ref);
+            const data = snapshot.data();
+            if (!data || data.status === "paid") return null;
+            transaction.update(ref, { hiddenAt: new Date().toISOString(), hiddenBy: env.PANEL_OWNER_DISCORD_ID });
+            return data;
+        });
+        if (!order) return reply.code(409).send({ error: "Pedido inexistente ou já pago. Vendas confirmadas não podem ser excluídas." });
+        await deleteOrderCart(order.discordId, request.params.id);
+        const guild = await client.guilds.fetch(env.GUILD_ID).catch(() => null);
+        const channel = await guild?.channels.fetch(order.channelId).catch(() => null);
+        const channelDeleted = !!guild && (!channel || (channel.type === ChannelType.GuildText && await channel.delete("Pedido removido do painel pela administração").then(() => true).catch(() => false)));
+        await firestore.collection("audit").add({ action: "payment_hide", orderId: request.params.id, channelDeleted, at: new Date().toISOString(), actor: env.PANEL_OWNER_DISCORD_ID }).catch(() => undefined);
+        return { ok: true, channelDeleted };
     });
     app.post<{ Params: { id: string } }>("/api/admin/payments/:id/deliver", async (request, reply) => {
         if (!authenticated(request, reply) || !validOrigin(request, reply)) return;

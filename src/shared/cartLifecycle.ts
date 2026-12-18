@@ -4,6 +4,14 @@ import { ChannelType, type Guild } from "discord.js";
 
 export type CartCloseReason = "user" | "inactive" | "admin";
 
+export async function deleteOrderCart(discordId: string, orderId: string) {
+    const ref = firestore.doc(`carts/${discordId}`);
+    await firestore.runTransaction(async transaction => {
+        const snapshot = await transaction.get(ref);
+        if (snapshot.data()?.orderId === orderId) transaction.delete(ref);
+    });
+}
+
 export async function closeOpenCart(guild: Guild, discordId: string, channelId: string, reason: CartCloseReason) {
     const ref = firestore.doc(`carts/${discordId}`);
     const cart = await firestore.runTransaction(async transaction => {

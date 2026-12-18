@@ -34,7 +34,7 @@ async function list(page: number, noticeText = "") {
         new ButtonBuilder().setCustomId(`cartadmin/list/${currentPage + 1}`).setLabel("Próxima").setEmoji(emoji("relogio")).setStyle(ButtonStyle.Secondary).setDisabled(currentPage >= totalPages - 1),
     );
     return { flags: "IsComponentsV2" as const, components: [createContainer(0x8fcf78,
-        `## ${constants.emojis.carrinho} Carrinhos em aberto\n${noticeText ? `${noticeText}\n` : ""}${carts.length} carrinho(s) · Página ${currentPage + 1} de ${totalPages}`,
+        `## ${constants.emojis.carrinho} Carrinhos em aberto\n${noticeText ? `${constants.emojis.informacao} ${noticeText}\n` : ""}${constants.emojis.produto} ${carts.length} carrinho(s) · Página ${currentPage + 1} de ${totalPages}`,
         Separator.Default,
         menu ?? `${constants.emojis.informacao} Nenhum carrinho em aberto.`,
         nav,
@@ -54,7 +54,7 @@ async function detail(discordId: string, page: number, confirmation = false) {
         ...(cart.status === "open" ? [new ButtonBuilder().setCustomId(`cartadmin/${confirmation ? "confirm" : "ask"}/${discordId}/${page}`).setLabel(confirmation ? "Confirmar fechamento" : "Fechar carrinho").setEmoji(emoji("recusar")).setStyle(ButtonStyle.Danger)] : []),
     );
     return { flags: "IsComponentsV2" as const, components: [createContainer(0x8fcf78,
-        `## ${constants.emojis.carrinho} Detalhes do carrinho\nComprador: <@${discordId}>\nCanal: <#${cart.channelId}>\nEstado: ${status}${Number.isFinite(lastActivity) ? `\nÚltima atividade: <t:${Math.floor(lastActivity / 1000)}:R>` : ""}`,
+        `## ${constants.emojis.carrinho} Detalhes do carrinho\n${constants.emojis.usuarios} Comprador: <@${discordId}>\n${constants.emojis.chaticon} Canal: <#${cart.channelId}>\n${constants.emojis.informacao} Estado: ${status}${Number.isFinite(lastActivity) ? `\n${constants.emojis.relogio} Última atividade: <t:${Math.floor(lastActivity / 1000)}:R>` : ""}`,
         Separator.Default,
         `${constants.emojis.produto} Itens\n${lines || "Nenhum item."}\n\n${constants.emojis.cartaoicon} Total: **${money(cartTotal(cart.items).total)}**${cart.couponCode ? `\nCupom: ${cart.couponCode}` : ""}`,
         ...(confirmation ? [Separator.Default, `${constants.emojis.alertaicon} Confirme o fechamento. O canal será excluído e o comprador perderá este carrinho.`] : []),

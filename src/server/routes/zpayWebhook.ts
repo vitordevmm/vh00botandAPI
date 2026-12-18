@@ -9,6 +9,7 @@ import { FieldValue } from "firebase-admin/firestore";
 import { createEvent } from "#base";
 import { verifyZpaySignature } from "#shared/zpaySignature.js";
 import { getZpayConfig } from "#shared/zpayConfig.js";
+import { deleteOrderCart } from "#shared/cartLifecycle.js";
 
 type Event = { event: string; data: { id: string; status: string; amount: number; idempotencyKey?: string; paymentMethod?: string } };
 export async function deliverPaidOrder(client: Client<true>, orderId: string) {
@@ -50,7 +51,7 @@ export async function deliverPaidOrder(client: Client<true>, orderId: string) {
         await channel.delete("Pedido pago e entregue");
     }
     await ref.update({ deliveryStatus: "complete", deliveredAt: new Date().toISOString() });
-    await firestore.doc(`carts/${order.discordId}`).delete().catch(() => undefined);
+    await deleteOrderCart(order.discordId, orderId).catch(() => undefined);
     } catch (error) {
         await ref.update({ deliveryStatus: "pending", deliveryErrorAt: new Date().toISOString() });
         throw error;
@@ -86,7 +87,7 @@ async function confirmPaidOrder(client: Client<true>, orderId: string, paymentId
         for (const item of items) { const current = sold.get(item.productId) ?? { count: 0, cents: 0 }; sold.set(item.productId, { count: current.count + 1, cents: current.cents + item.priceCents }); }
         for (const [productId, totals] of sold) transaction.update(firestore.doc(`products/${productId}`), { salesCount: FieldValue.increment(totals.count), grossSalesCents: FieldValue.increment(totals.cents) });
         if (couponRef && coupon?.exists) transaction.update(couponRef, { uses: (coupon.data()?.uses ?? 0) + 1, reserved: ["creating", "pending"].includes(data.status) ? Math.max(0, (coupon.data()?.reserved ?? 1) - 1) : coupon.data()?.reserved ?? 0 });
-        transaction.update(ref, { status: "paid", paymentId, paidAt: now, keys, deliveryStatus: "pending" });
+        transaction.update(ref, { status: "paid", paymentId, paidAt: now, keys, deliveryStatus: "pending", hiddenAt: FieldValue.delete() });
     });
     setImmediate(() => { void deliverPaidOrder(client, orderId).catch(() => undefined); });
     return true;
@@ -146,7 +147,7 @@ export function zpayWebhookRoutes(app: FastifyInstance, client: Client<true>) {
                     const guild = await client.guilds.fetch(env.GUILD_ID);
                     const channel = await guild.channels.fetch(order.channelId).catch(() => null);
                     if (channel?.type === ChannelType.GuildText) await channel.send({ flags: "IsComponentsV2", components: [createContainer(0xb95959, "O pagamento não foi concluído. Se quiser tentar novamente, selecione o produto no catálogo.")], allowedMentions: { parse: [] } }).catch(() => undefined);
-                    await firestore.doc(`carts/${order.discordId}`).delete().catch(() => undefined);
+                    await deleteOrderCart(order.discordId, orderId).catch(() => undefined);
                 }
                 return { ok: true };
             }
