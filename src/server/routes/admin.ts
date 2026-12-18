@@ -271,14 +271,33 @@ export function adminRoutes(app: FastifyInstance, client: Client<true>) {
         if (!authenticated(request, reply) || !validOrigin(request, reply)) return;
         const parsed = z.object({ name: z.string().trim().min(2).max(80), slug: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/).max(48) }).safeParse(request.body);
         if (!parsed.success) return reply.code(400).send({ error: "Produto inválido" });
-        const ref = firestore.doc(`products/${parsed.data.slug}`);
+        let slug = parsed.data.slug;
+        let ref = firestore.doc(`products/${slug}`);
+        let existing = await ref.get();
+        if (existing.exists && !existing.data()?.archivedAt) return reply.code(409).send({ error: "Já existe um produto com esse nome" });
+        if (existing.exists && existing.data()?.archivedAt) {
+            const keys = await firestore.collection("licenses").where("productId", "==", slug).limit(1).get();
+            const reusable = !existing.data()?.publication && !existing.data()?.salesCount && keys.empty;
+            if (!reusable) {
+                let available = false;
+                for (let number = 2; number <= 999; number++) {
+                    const suffix = `-${number}`;
+                    const candidate = `${parsed.data.slug.slice(0, 48 - suffix.length).replace(/-+$/, "")}${suffix}`;
+                    const candidateRef = firestore.doc(`products/${candidate}`);
+                    if (!(await candidateRef.get()).exists) { slug = candidate; ref = candidateRef; available = true; break; }
+                }
+                if (!available) return reply.code(409).send({ error: "Não há código disponível para esse produto" });
+            }
+        }
         try {
-            await ref.create({ name: parsed.data.name, slug: parsed.data.slug, title: parsed.data.name, description: "Selecione uma opção para comprar.", footer: "", imageUrl: "", color: "#8fcf78", channelId: "", cartCategoryId: "", clientRoleId: "", downloadChannelId: "", tutorialUrl: "", downloadUrl: "", offers: [], active: false, createdAt: new Date().toISOString(), salesCount: 0, grossSalesCents: 0 });
+            const data = { name: parsed.data.name, slug, title: parsed.data.name, description: "Selecione uma opção para comprar.", footer: "", imageUrl: "", color: "#8fcf78", channelId: "", cartCategoryId: "", clientRoleId: "", downloadChannelId: "", tutorialUrl: "", downloadUrl: "", offers: [], active: false, createdAt: new Date().toISOString(), salesCount: 0, grossSalesCents: 0 };
+            if (existing.exists && ref.id === parsed.data.slug) await ref.set(data);
+            else await ref.create(data);
         } catch (error) {
             if (typeof error === "object" && error !== null && "code" in error && error.code === 6) return reply.code(409).send({ error: "Código de produto já usado" });
             throw error;
         }
-        return reply.code(201).send({ id: ref.id, name: parsed.data.name, slug: parsed.data.slug, active: false });
+        return reply.code(201).send({ id: ref.id, name: parsed.data.name, slug, active: false });
     });
 
     app.put<{ Params: { id: string } }>("/api/admin/products/:id", async (request, reply) => {
@@ -325,14 +344,17 @@ export function adminRoutes(app: FastifyInstance, client: Client<true>) {
         const ref = firestore.doc(`products/${request.params.id}`);
         const snapshot = await ref.get();
         if (!snapshot.exists || snapshot.data()?.archivedAt) return reply.code(404).send({ error: "Produto não encontrado" });
-        await ref.update({ active: false, archivedAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
+        const keys = await firestore.collection("licenses").where("productId", "==", request.params.id).limit(1).get();
+        const canRemove = !snapshot.data()?.publication && !snapshot.data()?.salesCount && keys.empty;
+        if (canRemove) await ref.delete();
+        else await ref.update({ active: false, archivedAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
         const publication = snapshot.data()?.publication;
         if (publication?.channelId && publication?.messageId) {
             const guild = await client.guilds.fetch(env.GUILD_ID).catch(() => null);
             const channel = await guild?.channels.fetch(publication.channelId).catch(() => null);
             if (channel?.type === ChannelType.GuildText) await channel.messages.delete(publication.messageId).catch(() => undefined);
         }
-        await firestore.collection("audit").add({ action: "product_archive", productId: request.params.id, at: new Date().toISOString(), actor: env.PANEL_OWNER_DISCORD_ID }).catch(() => undefined);
+        await firestore.collection("audit").add({ action: canRemove ? "product_delete" : "product_archive", productId: request.params.id, at: new Date().toISOString(), actor: env.PANEL_OWNER_DISCORD_ID }).catch(() => undefined);
         return { ok: true };
     });
 
