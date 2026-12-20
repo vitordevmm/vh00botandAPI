@@ -11,6 +11,6 @@ export function registerRoutes(app: FastifyInstance, client: Client<true>) {
     app.get("/robots.txt", (_, reply) => reply.type("text/plain").send("User-agent: *\nDisallow: /\n"));
     adminRoutes(app, client);
     publicVerificationRoutes(app);
-    licenseRoutes(app);
+    licenseRoutes(app, client);
     zpayWebhookRoutes(app, client);
 }
